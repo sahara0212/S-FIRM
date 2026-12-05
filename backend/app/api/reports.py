@@ -121,6 +121,7 @@ def get_report(client_id: str, quarter: str, db: Session = Depends(get_db)):
         "approver": r.approver, "approved_at": r.approved_at.isoformat() if r.approved_at else None,
         "created_at": r.created_at.isoformat(), "updated_at": r.updated_at.isoformat(),
         "live": False,
+        "snapshot_available": bool(r.inspection_summary),
         "live_inspection_summary": insp,
         "live_improvement_summary": impr,
     }

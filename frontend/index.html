@@ -1475,6 +1475,8 @@ async function loadFromAPI() {
       if (data.law_api_status === 'cached') {
         // 미등록 망(테더링 등)에서는 마지막으로 수집한 실데이터를 그대로 사용한다.
         setDataBadgeWarning(`🟡 갱신 필요 · ${data.fetched_at || ''} 수집분 (현재 기간 미검증)`);
+      } else if (data.law_api_status === 'partial') {
+        setDataBadgeWarning('🟡 일부 법령만 수집됨 · 누락 법령은 확인 필요');
       } else if (data.law_api_status === 'error') {
         // 법령정보센터 OPEN API는 호출 서버의 IP·도메인 사전 등록이 필요하다.
         // 등록 전이고 캐시도 없으면 기준 법령 목록으로 화면을 구성한다.
@@ -4627,6 +4629,8 @@ function renderReport() {
   const r = _reportCache;
   renderReportStepper(r.status);
   renderReportSummary(r);
+  const summary = document.getElementById('report-summary-grid');
+  if (summary) summary.insertAdjacentHTML('afterbegin', `<div style="grid-column:1/-1;font-size:11px;color:#6B7280;">${r.snapshot_available ? '저장된 집계 스냅샷 · 월별 현황은 현재 데이터입니다.' : '현재 데이터 실시간 집계 · 집계 저장 시 스냅샷을 만듭니다.'}</div>`);
   renderReportHistory(r);
   renderReportMonthly();
   renderReportNote(r.note || '');
@@ -4724,7 +4728,7 @@ function renderReportMonthly() {
   }
   el.innerHTML = _reportMonthly.map(m => {
     const label = m.month ? m.month.replace(/(\d+)-(\d+)/, '$1년 $2월') : '';
-    const rate = m.total > 0 ? Math.round(m.ok / m.total * 100) : 0;
+    const rate = m.total > 0 ? Math.round((m.ok + (m.not_applicable || 0)) / m.total * 100) : 0;
     return `
     <div style="display:flex;align-items:center;gap:14px;padding:10px 0;border-bottom:1px solid #F9FAFB;">
       <div style="width:70px;font-size:12px;font-weight:700;color:#374151;flex-shrink:0;">${label}</div>

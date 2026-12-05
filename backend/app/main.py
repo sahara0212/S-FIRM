@@ -98,9 +98,9 @@ def read_index():
 # ── 법령 데이터 디스크 캐시 ────────────────────────────────────────────────
 # 법제처 OPEN API는 호출 서버의 IP 사전 등록이 필요하다. 등록된 망에서 한 번
 # 수집해 두면, 미등록 망(테더링 등)에서도 마지막 수집분을 그대로 보여준다.
-_LAW_CACHE_DIR = os.path.join(
+_LAW_CACHE_DIR = os.getenv("SFIRM_DATA_DIR", os.path.join(
     os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..")), "data"
-)
+))
 
 def _law_cache_path(key: str) -> str:
     safe = "".join(c if c.isalnum() or c in "-_" else "_" for c in key)
@@ -151,7 +151,7 @@ def get_law_monitoring(
 
         if has_live_source:
             payload = {
-                "status": "live", "law_api_status": "live", "law_api_message": "",
+                "status": "live", "law_api_status": "live" if all(item.get("source") == "live" for item in core.values()) else "partial", "law_api_message": "",
                 "core": core, "related": related,
                 "fetched_at": core[next(iter(core))]["last_fetched"] if core else "",
             }

@@ -272,6 +272,20 @@ def list_prohibitions(
     }
 
 
+@router.get("/prohibitions/{prohibition_id}/responsibilities")
+def get_responsibilities(client_id: str, session_id: str, prohibition_id: str,
+                         db: Session = Depends(get_db)):
+    from app.services.responsibilities import build_responsibilities
+    _get_session(client_id, session_id, db)
+    act = db.get(ProhibitedAct, prohibition_id)
+    if not act or act.session_id != session_id:
+        raise HTTPException(404, "해당 세션의 금지행위를 찾을 수 없습니다.")
+    structure = (db.query(DutyStructure)
+                 .filter(DutyStructure.client_id == client_id, DutyStructure.is_active == True)
+                 .order_by(DutyStructure.parsed_at.desc()).first())
+    return build_responsibilities(act, structure.executives or [] if structure else [], structure)
+
+
 # ── 금지행위 개별 수정/확정 ────────────────────────────────────────────────────
 @router.put("/prohibitions/{prohibition_id}")
 def update_prohibition(

@@ -157,7 +157,6 @@ def _seed_demo_progress(db) -> None:
     period = f"{now.year}-{now.month:02d}"
     if db.query(InspectionCheck).filter(
         InspectionCheck.client_id == _CLIENT_ID,
-        InspectionCheck.period == period,
     ).first():
         return
 

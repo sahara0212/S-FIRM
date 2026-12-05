@@ -27,6 +27,14 @@ def run_and_save(
     파이프라인 실행 후 DB 저장까지 수행.
     반환: { law_diff_count, prohibition_count, rule_count, log, error }
     """
+    # 분석 재실행으로 점검·승인·개선조치에 연결된 규칙을 삭제하지 않는다.
+    from app.db.models import InspectionCheck
+    linked = (db.query(InspectionCheck).join(BusinessRule)
+              .join(DutyMapping).join(ProhibitedAct)
+              .filter(ProhibitedAct.session_id == session.id).first())
+    if linked:
+        return {"error": "점검 기록이 있는 세션은 재생성할 수 없습니다. 새 분석 세션을 만드세요.", "log": []}
+
     initial_state = {
         "client_id":    client_id,
         "session_id":   session.id,

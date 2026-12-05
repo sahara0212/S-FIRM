@@ -3,7 +3,7 @@ import hashlib
 import secrets
 from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Body
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
@@ -65,6 +65,6 @@ def me(token: Optional[str] = None, db: Session = Depends(get_db)):
 
 
 @router.post("/logout")
-def logout(token: Optional[str] = None):
-    _TOKEN_STORE.pop(token, None)
+def logout(token: Optional[str] = None, body: Optional[dict] = Body(default=None)):
+    _TOKEN_STORE.pop(token or (body or {}).get("token"), None)
     return {"status": "ok"}

@@ -1,5 +1,6 @@
 """분기 보고서 API — 이행점검·개선조치 집계 + 결재 워크플로우"""
 from datetime import datetime
+import re
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -8,6 +9,7 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.db.database import get_db
+from app.api.inspection import get_inspection_period
 from app.db.models import QuarterlyReport, InspectionCheck, ImprovementAction, BusinessRule
 
 router = APIRouter(prefix="/api/v1/reports", tags=["reports"])
@@ -17,6 +19,8 @@ VALID_STATUSES = ["작성중", "검토완료", "결재완료"]
 # quarter → (from, to) 헬퍼
 def _quarter_range(quarter: str) -> tuple[str, str]:
     """'2026-Q2' → ('2026-04', '2026-06')"""
+    if not re.fullmatch(r"[0-9]{4}-Q[1-4]", quarter):
+        raise HTTPException(400, "분기는 YYYY-Q1~Q4 형식이어야 합니다.")
     year, q = quarter.split("-Q")
     q = int(q)
     month_from = (q - 1) * 3 + 1
@@ -26,18 +30,14 @@ def _quarter_range(quarter: str) -> tuple[str, str]:
 
 def _aggregate_inspection(db: Session, client_id: str, period_from: str, period_to: str) -> dict:
     """기간 내 이행점검 집계"""
-    checks = db.query(InspectionCheck).filter(
-        InspectionCheck.client_id == client_id,
-        InspectionCheck.period >= period_from,
-        InspectionCheck.period <= period_to,
-    ).all()
-
-    total   = len(checks)
-    ok      = sum(1 for c in checks if c.result == "적정")
-    needs   = sum(1 for c in checks if c.result == "개선필요")
-    na      = sum(1 for c in checks if c.result == "해당없음")
-    not_chk = sum(1 for c in checks if c.result == "미점검")
-    rate    = round(ok / total * 100) if total > 0 else 0
+    months = [f"{period_from[:4]}-{month:02d}" for month in range(int(period_from[-2:]), int(period_to[-2:]) + 1)]
+    items = [item for month in months for item in get_inspection_period(client_id, month, db)["items"]]
+    total = len(items)
+    ok = sum(i["result"] == "적정" for i in items)
+    needs = sum(i["result"] == "개선필요" for i in items)
+    na = sum(i["result"] == "해당없음" for i in items)
+    not_chk = sum(i["result"] == "미점검" for i in items)
+    rate = round((ok + na) / total * 100) if total else 0
 
     return {
         "total": total, "ok": ok, "needs_improvement": needs,
@@ -121,6 +121,9 @@ def get_report(client_id: str, quarter: str, db: Session = Depends(get_db)):
         "approver": r.approver, "approved_at": r.approved_at.isoformat() if r.approved_at else None,
         "created_at": r.created_at.isoformat(), "updated_at": r.updated_at.isoformat(),
         "live": False,
+        "snapshot_available": bool(r.inspection_summary),
+        "live_inspection_summary": insp,
+        "live_improvement_summary": impr,
     }
 
 
@@ -150,6 +153,8 @@ def upsert_report(body: ReportUpsert, db: Session = Depends(get_db)):
         )
         db.add(r)
     else:
+        if r.status != "작성중":
+            raise HTTPException(409, "검토·결재된 보고서의 집계는 변경할 수 없습니다.")
         r.inspection_summary  = insp
         r.improvement_summary = impr
         if body.note is not None:
@@ -173,6 +178,10 @@ def update_status(report_id: str, body: StatusUpdate, db: Session = Depends(get_
     if body.status not in VALID_STATUSES:
         raise HTTPException(400, f"status는 {VALID_STATUSES} 중 하나여야 합니다.")
 
+    if not body.actor or not body.actor.strip():
+        raise HTTPException(400, "검토·결재자 이름이 필요합니다.")
+    if VALID_STATUSES.index(body.status) != VALID_STATUSES.index(r.status) + 1:
+        raise HTTPException(409, "작성중 → 검토완료 → 결재완료 순서로 처리하세요.")
     now = datetime.utcnow()
     r.status = body.status
     if body.status == "검토완료":

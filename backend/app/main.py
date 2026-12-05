@@ -2,15 +2,19 @@ import json
 import os
 from contextlib import asynccontextmanager
 from typing import Optional
-from fastapi import FastAPI, UploadFile, File, Query
+from fastapi import FastAPI, UploadFile, File, Query, HTTPException
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from dotenv import load_dotenv
+load_dotenv(os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".env")), override=False)
 import anthropic
-from app.services.law_api import fetcher
+from app.services.law_api import fetcher, LawMonitoringFetcher, _now_kst
+from app.services.law_snapshots import LawSnapshots
+from datetime import date
 from app.core.analyzer import analyzer
-from app.db.database import init_db
+from app.db.database import init_db, engine
+from sqlalchemy import text
 from app.db.seed import seed_initial_data
 from app.api import clients as clients_router
 from app.api import documents as documents_router
@@ -21,9 +25,10 @@ from app.api import reports as reports_router
 from app.api import templates as templates_router
 from app.api import auth as auth_router
 from app.api import grc_import as grc_import_router
+from app.api import exports as exports_router
 from app.services.scheduler import create_scheduler
 
-load_dotenv(os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".env")), override=True)
+
 
 # Resolve paths relative to this file (works regardless of cwd)
 _BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
@@ -34,9 +39,17 @@ _scheduler = create_scheduler()
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    _scheduler.start()
-    yield
-    _scheduler.shutdown()
+    enabled = os.getenv("SFIRM_SCHEDULER_ENABLED", "1").lower() not in {"0", "false", "off"}
+    if enabled:
+        _law_snapshots.warm()
+        _scheduler.add_job(_law_snapshots.warm, 'interval', minutes=5,
+                           id='law_snapshot_refresh', replace_existing=True, max_instances=1)
+        _scheduler.start()
+    try:
+        yield
+    finally:
+        if enabled:
+            _scheduler.shutdown()
 
 app = FastAPI(title="S-FIRM Compliance API", version="2.0", lifespan=lifespan)
 
@@ -54,6 +67,7 @@ app.include_router(improvement_router.router)
 app.include_router(reports_router.router)
 app.include_router(templates_router.router)
 app.include_router(grc_import_router.router)
+app.include_router(exports_router.router)
 
 app.add_middleware(
     CORSMiddleware,
@@ -67,94 +81,67 @@ if os.path.isdir(_DOCS_DIR):
     app.mount("/docs", StaticFiles(directory=_DOCS_DIR), name="docs")
 
 
+@app.get("/api/v1/health")
+def health():
+    try:
+        with engine.connect() as connection:
+            connection.execute(text("SELECT 1"))
+    except Exception:
+        return JSONResponse({"status": "error", "database": "unavailable"}, status_code=503)
+    return {"status": "ok", "database": "connected",
+            "scheduler_running": _scheduler.running,
+            "integrations": {"ai_configured": bool(os.getenv("ANTHROPIC_API_KEY")),
+                             "law_account_configured": bool(os.getenv("OPEN_API_KEY"))},
+            "persistent_volume_configured": bool(os.getenv("RAILWAY_VOLUME_MOUNT_PATH"))}
+
+
 @app.get("/")
 def read_index():
-    return FileResponse(_FRONTEND_INDEX)
+    return FileResponse(_FRONTEND_INDEX, headers={"Cache-Control": "no-store, max-age=0"})
 
 
 # ── 법령 데이터 디스크 캐시 ────────────────────────────────────────────────
 # 법제처 OPEN API는 호출 서버의 IP 사전 등록이 필요하다. 등록된 망에서 한 번
 # 수집해 두면, 미등록 망(테더링 등)에서도 마지막 수집분을 그대로 보여준다.
-_LAW_CACHE_DIR = os.path.join(
+_LAW_CACHE_DIR = os.getenv("SFIRM_DATA_DIR", os.path.join(
     os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..")), "data"
+))
+
+def _collect_law_snapshot(days, from_date, to_date):
+    # The background worker has its own provider state, separate from diff requests.
+    provider = LawMonitoringFetcher()
+    core = provider.fetch_monitoring_data(days=days, from_date=from_date, to_date=to_date)
+    related = provider.fetch_related_data(days=days, from_date=from_date, to_date=to_date)
+    return {"status": "live", "law_api_status": "live", "core": core,
+            "related": related, "fetched_at": _now_kst().strftime("%Y.%m.%d %H:%M"),
+            "law_api_message": provider.last_error or ""}
+
+
+_law_snapshots = LawSnapshots(
+    _LAW_CACHE_DIR, os.path.join(os.path.dirname(__file__), "law_cache_seed"),
+    _collect_law_snapshot,
 )
-
-def _law_cache_path(key: str) -> str:
-    safe = "".join(c if c.isalnum() or c in "-_" else "_" for c in key)
-    return os.path.join(_LAW_CACHE_DIR, f"law_cache_{safe}.json")
-
-def _save_law_cache(key: str, payload: dict) -> None:
-    try:
-        os.makedirs(_LAW_CACHE_DIR, exist_ok=True)
-        with open(_law_cache_path(key), "w", encoding="utf-8") as f:
-            json.dump(payload, f, ensure_ascii=False)
-    except Exception as e:
-        print(f"[LawCache] 저장 실패: {e}")
-
-# 저장소에 포함되는 시드 캐시 — 등록된 망에서 수집해 커밋해 둔다.
-# Railway처럼 IP가 등록되지 않은 환경에서도 실제 법령 데이터를 표시하기 위함.
-_LAW_SEED_CACHE_DIR = os.path.join(os.path.dirname(__file__), "law_cache_seed")
-
-def _load_law_cache(key: str) -> Optional[dict]:
-    safe = "".join(c if c.isalnum() or c in "-_" else "_" for c in key)
-    for path in (_law_cache_path(key),
-                 os.path.join(_LAW_SEED_CACHE_DIR, f"law_cache_{safe}.json")):
-        try:
-            if os.path.exists(path):
-                with open(path, encoding="utf-8") as f:
-                    return json.load(f)
-        except Exception as e:
-            print(f"[LawCache] 읽기 실패 {path}: {e}")
-    return None
 
 
 @app.get("/api/v1/law-monitoring")
 def get_law_monitoring(
     days: int = Query(default=7, ge=1, le=365),
     from_date: Optional[str] = Query(default=None, description="YYYY-MM-DD"),
-    to_date:   Optional[str] = Query(default=None, description="YYYY-MM-DD"),
+    to_date: Optional[str] = Query(default=None, description="YYYY-MM-DD"),
 ):
-    """
-    법제처 OpenAPI 실데이터 기반 핵심/유관 법령 모니터링.
-    - days: 최근 N일 (기본 7)
-    - from_date / to_date: 직접 기간 지정 (YYYY-MM-DD), 입력 시 days 무시
-    """
-    cache_key = f"{from_date or ''}_{to_date or ''}_{days}"
-    fetcher.reset_circuit()
-    try:
-        core    = fetcher.fetch_monitoring_data(days=days, from_date=from_date, to_date=to_date)
-        related = fetcher.fetch_related_data(days=days, from_date=from_date, to_date=to_date)
-        has_live_source = any(item.get("source") == "live" for item in core.values())
-
-        if has_live_source:
-            payload = {
-                "status": "live", "law_api_status": "live", "law_api_message": "",
-                "core": core, "related": related,
-                "fetched_at": core[next(iter(core))]["last_fetched"] if core else "",
-            }
-            _save_law_cache(cache_key, payload)
-            return JSONResponse(payload)
-
-        # 실시간 호출 실패 — 마지막으로 수집한 데이터가 있으면 그대로 사용한다.
-        cached = _load_law_cache(cache_key)
-        if cached:
-            cached["law_api_status"]  = "cached"
-            cached["law_api_message"] = fetcher.last_error or ""
-            return JSONResponse(cached)
-
-        return JSONResponse({
-            "status":  "live",
-            "law_api_status": "error",
-            "law_api_message": fetcher.last_error or "법령정보센터 데이터를 가져오지 못했습니다.",
-            "core":    core,
-            "related": related,
-            "fetched_at": core[next(iter(core))]["last_fetched"] if core else "",
-        })
-    except Exception as e:
-        return JSONResponse(
-            {"status": "error", "message": str(e)},
-            status_code=500,
-        )
+    """Return the last collected snapshot immediately; refresh stale data in background."""
+    if bool(from_date) != bool(to_date):
+        raise HTTPException(400, "시작일과 종료일을 함께 입력하세요.")
+    if from_date and to_date:
+        try:
+            start, end = date.fromisoformat(from_date), date.fromisoformat(to_date)
+            if start > end or (end - start).days > 365:
+                raise ValueError()
+        except ValueError:
+            raise HTTPException(400, "조회 기간은 올바른 날짜로 최대 1년까지 지정하세요.")
+        days = 7  # One canonical key per custom date range.
+    return JSONResponse(_law_snapshots.request(days, from_date, to_date),
+                        headers={"Cache-Control": "no-store"})
 
 
 # ── 법령 버전 diff ────────────────────────────────────────────────────────

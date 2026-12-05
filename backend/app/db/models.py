@@ -188,6 +188,9 @@ class InspectionCheck(Base):
     created_at: Mapped[datetime]      = mapped_column(DateTime, default=_now)
     updated_at: Mapped[datetime]      = mapped_column(DateTime, default=_now, onupdate=_now)
 
+    wf_step: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    workflow_history: Mapped[Optional[list]] = mapped_column(JSON)
+
     rule: Mapped["BusinessRule"] = relationship(back_populates="inspection_checks")
 
 

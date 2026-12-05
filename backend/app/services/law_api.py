@@ -7,6 +7,12 @@ import requests
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta
 import os
+from zoneinfo import ZoneInfo
+
+
+def _now_kst():
+    """법령 조회 기간과 표시 시각은 한국 시간을 기준으로 계산한다."""
+    return datetime.now(ZoneInfo("Asia/Seoul")).replace(tzinfo=None)
 
 
 class LawMonitoringFetcher:
@@ -275,10 +281,10 @@ class LawMonitoringFetcher:
                     hour=23, minute=59, second=59
                 )
             except ValueError:
-                cutoff_end   = datetime.now()
+                cutoff_end   = _now_kst()
                 cutoff_start = cutoff_end - timedelta(days=days)
         else:
-            cutoff_end   = datetime.now()
+            cutoff_end   = _now_kst()
             cutoff_start = cutoff_end - timedelta(days=days)
 
         # 기간이 길수록 더 많은 연혁 조회
@@ -391,7 +397,7 @@ class LawMonitoringFetcher:
                 "emoji":        law_def["emoji"],
                 "changes":      changes,
                 "source":       "live" if history else "fallback",
-                "last_fetched": datetime.now().strftime("%Y.%m.%d %H:%M"),
+                "last_fetched": _now_kst().strftime("%Y.%m.%d %H:%M"),
             }
 
         return result
@@ -410,10 +416,10 @@ class LawMonitoringFetcher:
                     hour=23, minute=59, second=59
                 )
             except ValueError:
-                cutoff_end   = datetime.now()
+                cutoff_end   = _now_kst()
                 cutoff_start = cutoff_end - timedelta(days=days)
         else:
-            cutoff_end   = datetime.now()
+            cutoff_end   = _now_kst()
             cutoff_start = cutoff_end - timedelta(days=days)
 
         result = []

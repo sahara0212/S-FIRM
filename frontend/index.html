@@ -1455,7 +1455,7 @@ async function loadFromAPI() {
     } else {
       url += `?days=${currentFilter.days}`;
     }
-    const resp = await apiFetch(url, { signal: AbortSignal.timeout(45000) });
+    const resp = await apiFetch(url, { signal: AbortSignal.timeout(120000) });
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
     const data = await resp.json();
 
@@ -1776,7 +1776,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   loadInspection().then(() => {
     loadDashboard();
     // 법령 모니터링 데이터도 백그라운드 로드 (모니터링 탭 전환 시 즉시 표시)
-    loadFromAPI().then(() => {});
+    loadFromAPI().then(() => renderMonitor());
   });
 });
 

@@ -1445,7 +1445,21 @@ function setDataBadgeWarning(message) {
   badge.textContent = message || '🟡 기준 법령 표시 중';
 }
 
+let _lawRequestId = 0;
+let _lawRefreshTimer = null;
+let _lawAbortController = null;
+let _monitorHasData = false;
+let _monitorMessage = '법령 수집 결과를 불러오고 있습니다.';
+
 async function loadFromAPI() {
+  clearTimeout(_lawRefreshTimer);
+  if (!HAS_BACKEND || _DEMO_MODE) return;
+  const requestId = ++_lawRequestId;
+  _lawAbortController?.abort();
+  const controller = new AbortController();
+  _lawAbortController = controller;
+  const timeout = setTimeout(() => controller.abort(), 4500);
+  let pollDelay = 30000;
   const loading = document.getElementById('period-loading');
   if (loading) loading.style.display = 'inline';
   try {
@@ -1455,9 +1469,19 @@ async function loadFromAPI() {
     } else {
       url += `?days=${currentFilter.days}`;
     }
-    const resp = await apiFetch(url, { signal: AbortSignal.timeout(120000) });
+    const resp = await apiFetch(url, { signal: controller.signal });
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
     const data = await resp.json();
+    if (requestId !== _lawRequestId) return;
+    _monitorHasData = data.data_available !== false && !!Object.keys(data.core || {}).length;
+    _monitorMessage = data.last_refresh_error
+      ? '법령 수집에 실패했습니다. 잠시 후 다시 확인합니다.'
+      : '새 조회 기간의 법령을 수집 중입니다. 완료되면 자동으로 표시됩니다.';
+    pollDelay = data.refreshing ? 2000 : 30000;
+    if (!_monitorHasData) {
+      setDataBadgeWarning('🟡 새 조회 기간 수집 중 · 완료 후 자동 표시');
+      return;
+    }
 
     if (data.status === 'live' && data.core) {
       for (const [key, val] of Object.entries(data.core)) {
@@ -1474,7 +1498,7 @@ async function loadFromAPI() {
       }
       if (data.law_api_status === 'cached') {
         // 미등록 망(테더링 등)에서는 마지막으로 수집한 실데이터를 그대로 사용한다.
-        setDataBadgeWarning(`🟡 갱신 필요 · ${data.fetched_at || ''} 수집분 (현재 기간 미검증)`);
+        setDataBadgeWarning(`🟡 ${data.fetched_at || ''} 수집분 · ${data.refreshing ? '백그라운드 갱신 중' : '갱신 대기'}`);
       } else if (data.law_api_status === 'partial') {
         setDataBadgeWarning('🟡 일부 법령만 수집됨 · 누락 법령은 확인 필요');
       } else if (data.law_api_status === 'error') {
@@ -1483,15 +1507,29 @@ async function loadFromAPI() {
         setDataBadgeWarning('🟡 기준 법령 표시 중 · 실시간 연동 준비');
       } else {
         setDataBadge(true, data.fetched_at);
+        if (data.served_from_cache) {
+          document.getElementById('data-source-badge').textContent = `🟢 최근 수집 · ${data.fetched_at || ''} KST`;
+        }
       }
     }
   } catch (e) {
-    setDataBadge(false, null);
-    console.info(`[S-FIRM] API 미연결(${e.message}) — 샘플 데이터로 표시`);
+    if (requestId !== _lawRequestId) return;
+    _monitorMessage = '법령 연결이 지연되고 있습니다. 자동으로 다시 확인합니다.';
+    setDataBadgeWarning(_monitorHasData ? '🟡 연결 지연 · 마지막 수집분 표시' : '🟡 법령 연결 확인 중');
   } finally {
-    if (loading) loading.style.display = 'none';
+    clearTimeout(timeout);
+    if (requestId === _lawRequestId) {
+      if (loading) loading.style.display = 'none';
+      _lawRefreshTimer = setTimeout(() => {
+        if (!document.hidden && !_DEMO_MODE) loadFromAPI().then(() => renderMonitor());
+      }, pollDelay);
+    }
   }
 }
+
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && HAS_BACKEND && !_DEMO_MODE) loadFromAPI().then(() => renderMonitor());
+});
 
 async function loadProhibitions(force = false) {
   if (_prohibLoaded && !force) return;
@@ -1766,6 +1804,9 @@ document.addEventListener('DOMContentLoaded', async () => {
   // 백엔드 없는 정적 배포(GitHub Pages 등): 시연용 데모 모드 자동 활성 → 샘플 데이터 표시
   if (!HAS_BACKEND && !_DEMO_MODE) toggleDemoMode();
 
+  // 법령은 고객사/로그인 조회와 독립적으로 시작해 화면 진입을 지연시키지 않는다.
+  loadFromAPI().then(() => renderMonitor());
+
   // 자동 로그인 확인 (토큰 없으면 로그인 오버레이 표시)
   await checkAutoLogin();
 
@@ -1776,7 +1817,6 @@ document.addEventListener('DOMContentLoaded', async () => {
   loadInspection().then(() => {
     loadDashboard();
     // 법령 모니터링 데이터도 백그라운드 로드 (모니터링 탭 전환 시 즉시 표시)
-    loadFromAPI().then(() => renderMonitor());
   });
 });
 
@@ -2081,6 +2121,12 @@ function mHeader(title) {
 // TAB 1: 법령 모니터링
 // ═══════════════════════════════════════
 function renderMonitor() {
+  if (HAS_BACKEND && !_DEMO_MODE && !_monitorHasData) {
+    document.getElementById('weekly-grid').innerHTML = '';
+    document.getElementById('related-laws-grid').innerHTML = '';
+    document.getElementById('core-laws-grid').innerHTML = `<div style="grid-column:1/-1;padding:24px;color:#6B7280;">${_monitorMessage}</div>`;
+    return;
+  }
   const coreOrder = ['pipa','cipa','aiba','efsr','itna','fgsl'];
   document.getElementById('core-laws-grid').innerHTML = coreOrder.map(id => {
     const l = LAW_CHANGES[id];

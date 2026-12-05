@@ -92,7 +92,7 @@ def health():
 
 @app.get("/")
 def read_index():
-    return FileResponse(_FRONTEND_INDEX)
+    return FileResponse(_FRONTEND_INDEX, headers={"Cache-Control": "no-store, max-age=0"})
 
 
 # ── 법령 데이터 디스크 캐시 ────────────────────────────────────────────────

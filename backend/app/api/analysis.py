@@ -63,6 +63,14 @@ class ProhibitionUpdate(BaseModel):
 
 
 # ── 헬퍼 ──────────────────────────────────────────────────────────────────────
+def _ensure_regeneration_safe(session_id, db):
+    from app.db.models import InspectionCheck
+    linked = (db.query(InspectionCheck).join(BusinessRule).join(DutyMapping).join(ProhibitedAct)
+              .filter(ProhibitedAct.session_id == session_id).first())
+    if linked:
+        raise HTTPException(409, "점검 기록이 있는 세션은 재생성할 수 없습니다. 새 분석 세션을 만드세요.")
+
+
 def _get_session(client_id: str, session_id: str, db: Session) -> AnalysisSession:
     s = db.get(AnalysisSession, session_id)
     if not s or s.client_id != client_id:
@@ -109,6 +117,7 @@ async def run_extraction(
       { "law_ids": ["pipa","aiba",...] }  # 확장 모드
     """
     session = _get_session(client_id, session_id, db)
+    _ensure_regeneration_safe(session_id, db)
 
     # 활성 책무구조 로드
     ds = (
@@ -171,6 +180,7 @@ async def run_extraction(
         db.commit()
         raise HTTPException(500, f"금지행위 추출 실패: {e}")
 
+    _ensure_regeneration_safe(session_id, db)
     # 기존 결과 삭제 후 재저장 (재실행 가능하도록)
     existing = db.query(ProhibitedAct).filter(ProhibitedAct.session_id == session_id).all()
     for p in existing:
@@ -359,6 +369,7 @@ async def run_rule_generation(
     """
     _get_session(client_id, session_id, db)
 
+    _ensure_regeneration_safe(session_id, db)
     # 대상 금지행위 수집 (매핑이 있는 것만)
     q = (
         db.query(ProhibitedAct)
@@ -518,9 +529,11 @@ def update_rule(
     """업무규칙 수정 및 상태 변경"""
     _get_session(client_id, session_id, db)
     rule = db.get(BusinessRule, rule_id)
-    if not rule:
+    if not rule or rule.duty_mapping.prohibited_act.session_id != session_id:
         raise HTTPException(404, "업무규칙을 찾을 수 없습니다.")
 
+    if body.status is not None and body.status not in {"draft", "reviewing", "completed", "discussion", "on_hold"}:
+        raise HTTPException(400, "지원하지 않는 업무규칙 상태입니다.")
     for field in ["name", "description", "trigger_condition",
                   "actions", "exceptions", "system_guide", "status"]:
         val = getattr(body, field)

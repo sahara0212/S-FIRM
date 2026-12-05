@@ -465,7 +465,7 @@
     <div style="display: flex; justify-content: flex-end; gap: 8px; margin-bottom: 24px;">
       <button onclick="exportData('json')" style="background:#F3F4F6; border:none; border-radius:10px; padding:8px 16px; font-size:12px; font-weight:700; cursor:pointer;"><i class="fas fa-code" style="margin-right:5px"></i>JSON</button>
       <button onclick="exportData('excel')" style="background:#F3F4F6; border:none; border-radius:10px; padding:8px 16px; font-size:12px; font-weight:700; cursor:pointer;"><i class="fas fa-table" style="margin-right:5px"></i>Excel</button>
-      <button onclick="exportData('pdf')" style="background:#000; color:#fff; border:none; border-radius:10px; padding:8px 16px; font-size:12px; font-weight:700; cursor:pointer;"><i class="fas fa-file-pdf" style="margin-right:5px"></i>PDF 리포트</button>
+      <button onclick="exportData('pdf')" style="background:#000; color:#fff; border:none; border-radius:10px; padding:8px 16px; font-size:12px; font-weight:700; cursor:pointer;"><i class="fas fa-file-pdf" style="margin-right:5px"></i>인쇄 / PDF</button>
     </div>
     <p class="sec-label">현황 요약</p>
     <div style="display: grid; grid-template-columns: repeat(4,1fr); gap: 12px; margin-bottom: 28px;" id="rules-stats-grid"></div>
@@ -1171,7 +1171,7 @@ function renderRoleContextBanner() {
           <div style="font-size:11px;opacity:0.75;margin-top:1px;">${r.hint}</div>
         </div>
         ${notInput > 0
-          ? `<button onclick="sendReminder()" style="padding:6px 14px;border-radius:8px;border:none;background:#DC2626;color:#fff;font-size:11px;font-weight:700;cursor:pointer;white-space:nowrap;flex-shrink:0;">⚠️ 미입력 ${notInput}건 독촉</button>`
+          ? `<button onclick="sendReminder()" style="padding:6px 14px;border-radius:8px;border:none;background:#DC2626;color:#fff;font-size:11px;font-weight:700;cursor:pointer;white-space:nowrap;flex-shrink:0;">⚠️ 미입력 ${notInput}건 안내문</button>`
           : `<span style="font-size:12px;font-weight:700;color:#059669;white-space:nowrap;">✅ 전원 입력 완료</span>`}
       </div>
       <div style="display:grid;grid-template-columns:repeat(4,1fr);gap:8px;">
@@ -1242,15 +1242,32 @@ function renderRoleContextBanner() {
 
 function sendReminder() {
   const notInput = _inspCache.filter(i => (i.wf_step ?? 0) === 0 && i.result === '미점검');
-  showToast(`📨 미입력 ${notInput.length}건 담당자에게 독촉 발송 완료`);
+  const text = notInput.map(i => `${i.rule_code}: ${i.name} (${i.first_duty || '담당 미지정'})`).join('\n');
+  const blob = new Blob([`미입력 점검 안내 — ${document.getElementById('insp-period-select')?.value || ''}\n${text}`], {type:'text/plain;charset=utf-8'});
+  const url = URL.createObjectURL(blob); const link = document.createElement('a'); link.href = url; link.download = 'inspection-reminder.txt'; link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  showToast('안내문 다운로드 · 메일/메신저에서 직접 전달하세요.');
 }
 
-function advanceWorkflow(ruleId) {
+async function advanceWorkflow(ruleId) {
   const item = _inspCache.find(i => i.rule_id === ruleId);
   if (!item) return;
   const r = ROLES[_ACTIVE_ROLE];
   if (r.wf_action_at < 0 || (item.wf_step ?? 0) !== r.wf_action_at) return;
-  item.wf_step = (item.wf_step ?? 0) + 1;
+  if (!_DEMO_MODE) {
+    try {
+      const response = await apiFetch(`${API_BASE}/api/v1/inspection/workflow/advance`, {
+        method: 'POST', headers: {'Content-Type':'application/json', 'Authorization': `Bearer ${localStorage.getItem('sfirm_token') || ''}`},
+        body: JSON.stringify({client_id:ACTIVE_CLIENT_ID, rule_id:ruleId, period:document.getElementById('insp-period-select').value, expected_step:item.wf_step ?? 0})
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.detail || '처리 실패');
+      item.wf_step = data.wf_step;
+      item.workflow_history = data.workflow_history;
+    } catch (error) { showToast(error.message); return; }
+  } else {
+    item.wf_step = (item.wf_step ?? 0) + 1;
+  }
   const row = document.getElementById(`insp-row-${ruleId}`);
   if (row) row.outerHTML = inspRowHtml(item);
   renderRoleContextBanner();
@@ -1365,7 +1382,7 @@ function toggleDemoMode() {
 }
 
 // 매뉴얼 PDF는 공개 저장소에 두지 않으므로, 배포 환경에 없으면 버튼을 숨긴다.
-fetch('/docs/sfirm-manual-v2.pdf', { method: 'HEAD' })
+apiFetch('/docs/sfirm-manual-v2.pdf', { method: 'HEAD' })
   .then(r => { if (!r.ok) document.getElementById('manual-link')?.remove(); })
   .catch(() => document.getElementById('manual-link')?.remove());
 
@@ -1388,6 +1405,7 @@ const EXEC_CHAIN = {
 
 // 포트에 따라 API 베이스 URL 결정
 // - FastAPI가 직접 서빙하는 경우: 동일 오리진 → ''
+const HAS_BACKEND = window.location.protocol !== 'file:' && !window.location.hostname.endsWith('.github.io');
 const API_BASE = (() => {
   const { port, hostname } = window.location;
   // Railway 또는 원격 호스트 → 같은 서버에서 서빙하므로 상대경로
@@ -1397,6 +1415,15 @@ const API_BASE = (() => {
   // 로컬 정적 서버 (port 3000 등) → 로컬 백엔드 직접 지정
   return 'http://127.0.0.1:8766';
 })();
+
+async function apiFetch(url, options = {}) {
+  const method = (options.method || 'GET').toUpperCase();
+  const authRequest = String(url).includes('/api/v1/auth/');
+  if (_DEMO_MODE && !authRequest && !['GET', 'HEAD'].includes(method)) {
+    throw new Error('데모 모드에서는 서버 변경·AI 실행을 할 수 없습니다. 데모를 종료해 주세요.');
+  }
+  return window.fetch(url, options);
+}
 
 function setDataBadge(isLive, fetchedAt) {
   const badge = document.getElementById('data-source-badge');
@@ -1428,14 +1455,14 @@ async function loadFromAPI() {
     } else {
       url += `?days=${currentFilter.days}`;
     }
-    const resp = await fetch(url, { signal: AbortSignal.timeout(15000) });
+    const resp = await apiFetch(url, { signal: AbortSignal.timeout(15000) });
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
     const data = await resp.json();
 
     if (data.status === 'live' && data.core) {
       for (const [key, val] of Object.entries(data.core)) {
         if (LAW_CHANGES[key]) {
-          if (val.changes?.length) LAW_CHANGES[key].changes = val.changes;
+          LAW_CHANGES[key].changes = Array.isArray(val.changes) ? val.changes : [];
           if (val.name) LAW_CHANGES[key].name = val.name;
         }
       }
@@ -1447,7 +1474,7 @@ async function loadFromAPI() {
       }
       if (data.law_api_status === 'cached') {
         // 미등록 망(테더링 등)에서는 마지막으로 수집한 실데이터를 그대로 사용한다.
-        setDataBadgeWarning(`🟡 최근 수집 데이터 · ${data.fetched_at || ''} 기준`);
+        setDataBadgeWarning(`🟡 갱신 필요 · ${data.fetched_at || ''} 수집분 (현재 기간 미검증)`);
       } else if (data.law_api_status === 'error') {
         // 법령정보센터 OPEN API는 호출 서버의 IP·도메인 사전 등록이 필요하다.
         // 등록 전이고 캐시도 없으면 기준 법령 목록으로 화면을 구성한다.
@@ -1467,7 +1494,7 @@ async function loadFromAPI() {
 async function loadProhibitions(force = false) {
   if (_prohibLoaded && !force) return;
   try {
-    const resp = await fetch(
+    const resp = await apiFetch(
       `${API_BASE}/api/v1/clients/${ACTIVE_CLIENT_ID}/sessions/${ACTIVE_SESSION_ID}/prohibitions`,
       { signal: AbortSignal.timeout(10000) }
     );
@@ -1480,12 +1507,17 @@ async function loadProhibitions(force = false) {
 async function loadRules(force = false) {
   if (_rulesLoaded && !force) return;
   try {
-    const resp = await fetch(
+    const resp = await apiFetch(
       `${API_BASE}/api/v1/clients/${ACTIVE_CLIENT_ID}/sessions/${ACTIVE_SESSION_ID}/rules`,
       { signal: AbortSignal.timeout(10000) }
     );
     const data = await resp.json();
     _rulesCache = data.items || [];
+    _ruleActions = {};
+    for (const rule of _rulesCache) {
+      const status = {completed:'승인',reviewing:'검토',discussion:'협의필요',on_hold:'보류'}[rule.status];
+      if (status) _ruleActions[rule.id] = {status};
+    }
     _rulesLoaded = true;
   } catch (e) { console.warn('[S-FIRM] 업무규칙 로딩 실패:', e.message); }
 }
@@ -1561,25 +1593,25 @@ function onLoginSuccess(user) {
 async function checkAutoLogin() {
   const token = localStorage.getItem(_AUTH_KEY);
   if (!token) {
-    if (API_BASE) await quickLogin('dept_head', {silent: true});
+    if (HAS_BACKEND) await quickLogin('dept_head', {silent: true});
     else _showLoginOverlay();
     return;
   }
   // 데모(정적 배포): 저장된 데모 토큰으로 세션 복원
-  if (!API_BASE && token.startsWith('demo-')) {
+  if (!HAS_BACKEND && token.startsWith('demo-')) {
     const u = token.slice(5);
     const acct = _DEMO_ACCOUNTS.find(a => a.username === u);
     onLoginSuccess(acct ? { role: acct.role, display_name: acct.display } : { role: '책무담당자', display_name: u });
     return;
   }
   try {
-    const res = await fetch(`${API_BASE}/api/v1/auth/me?token=${token}`);
+    const res = await apiFetch(`${API_BASE}/api/v1/auth/me?token=${token}`);
     if (!res.ok) throw new Error();
     const user = await res.json();
     onLoginSuccess(user);
   } catch {
     localStorage.removeItem(_AUTH_KEY);
-    if (API_BASE) await quickLogin('dept_head', {silent: true});
+    if (HAS_BACKEND) await quickLogin('dept_head', {silent: true});
     else _showLoginOverlay();
   }
 }
@@ -1598,7 +1630,7 @@ async function doLogin() {
   errEl.style.display = 'none';
 
   // 데모(정적 배포·백엔드 없음): 클라이언트 인증으로 모두 허용
-  if (!API_BASE) {
+  if (!HAS_BACKEND) {
     const acct = _DEMO_ACCOUNTS.find(a => a.username === username);
     const user = acct
       ? { role: acct.role, display_name: acct.display }
@@ -1610,7 +1642,7 @@ async function doLogin() {
   }
 
   try {
-    const res = await fetch(`${API_BASE}/api/v1/auth/login`, {
+    const res = await apiFetch(`${API_BASE}/api/v1/auth/login`, {
       method: 'POST',
       headers: {'Content-Type':'application/json'},
       body: JSON.stringify({username, password}),
@@ -1633,7 +1665,7 @@ async function doLogin() {
 async function doLogout() {
   const token = localStorage.getItem(_AUTH_KEY);
   if (token) {
-    fetch(`${API_BASE}/api/v1/auth/logout`, {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({token})}).catch(()=>{});
+    apiFetch(`${API_BASE}/api/v1/auth/logout`, {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({token})}).catch(()=>{});
     localStorage.removeItem(_AUTH_KEY);
   }
   document.getElementById('user-info-area').style.display = 'none';
@@ -1702,11 +1734,11 @@ async function switchDemoUser(username) {
   const token = localStorage.getItem(_AUTH_KEY);
   // 백그라운드에서 로그아웃 후 새 계정으로 로그인
   if (token) {
-    fetch(`${API_BASE}/api/v1/auth/logout`, {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({token})}).catch(()=>{});
+    apiFetch(`${API_BASE}/api/v1/auth/logout`, {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({token})}).catch(()=>{});
     localStorage.removeItem(_AUTH_KEY);
   }
   try {
-    const res = await fetch(`${API_BASE}/api/v1/auth/login`, {
+    const res = await apiFetch(`${API_BASE}/api/v1/auth/login`, {
       method: 'POST',
       headers: {'Content-Type':'application/json'},
       body: JSON.stringify({username, password: 'sfirm2026'}),
@@ -1730,7 +1762,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   document.getElementById('login-overlay').style.display = 'none';
 
   // 백엔드 없는 정적 배포(GitHub Pages 등): 시연용 데모 모드 자동 활성 → 샘플 데이터 표시
-  if (!API_BASE && !_DEMO_MODE) toggleDemoMode();
+  if (!HAS_BACKEND && !_DEMO_MODE) toggleDemoMode();
 
   // 자동 로그인 확인 (토큰 없으면 로그인 오버레이 표시)
   await checkAutoLogin();
@@ -1851,7 +1883,7 @@ function renderDashboard() {
             <div style="background:rgba(99,102,241,0.2);border:1px solid rgba(99,102,241,0.4);border-radius:12px;padding:8px 16px;text-align:center;"><div style="font-size:20px;font-weight:900;">${inReview}</div><div style="font-size:10px;opacity:0.8;">검토·승인 대기</div></div>
             <div style="background:rgba(16,185,129,0.2);border:1px solid rgba(16,185,129,0.4);border-radius:12px;padding:8px 16px;text-align:center;"><div style="font-size:20px;font-weight:900;">${approved}</div><div style="font-size:10px;opacity:0.8;">최종 승인</div></div>
           </div>
-          ${notInput > 0 ? `<button onclick="switchTab('inspection');showToast('미입력 부서에 독촉 발송 완료')" style="background:#EF4444;border:none;color:#fff;border-radius:10px;padding:10px 18px;font-size:12px;font-weight:800;cursor:pointer;white-space:nowrap;">⚠️ 미입력 ${notInput}건 독촉</button>` : `<div style="background:rgba(16,185,129,0.2);border:1px solid rgba(16,185,129,0.4);border-radius:10px;padding:10px 18px;font-size:12px;font-weight:800;white-space:nowrap;">✅ 전원 입력 완료</div>`}
+          ${notInput > 0 ? `<button onclick="switchTab('inspection');sendReminder()" style="background:#EF4444;border:none;color:#fff;border-radius:10px;padding:10px 18px;font-size:12px;font-weight:800;cursor:pointer;white-space:nowrap;">⚠️ 미입력 ${notInput}건 안내문</button>` : `<div style="background:rgba(16,185,129,0.2);border:1px solid rgba(16,185,129,0.4);border-radius:10px;padding:10px 18px;font-size:12px;font-weight:800;white-space:nowrap;">✅ 전원 입력 완료</div>`}
         </div>`,
       '부서원': `
         <div style="display:flex;align-items:center;gap:16px;flex-wrap:wrap;">
@@ -1947,7 +1979,7 @@ function renderDashboard() {
   const imprEl = document.getElementById('db-improvement');
   if (imprEl) {
     const clientId = (typeof ACTIVE_CLIENT_ID !== 'undefined' ? ACTIVE_CLIENT_ID : null) || _CLIENT_ID_FALLBACK;
-    fetch(`${API_BASE}/api/v1/improvement/${clientId}`)
+    apiFetch(`${API_BASE}/api/v1/improvement/${clientId}`)
       .then(r => r.ok ? r.json() : []).then(actions => {
         if (!Array.isArray(actions)) actions = [];
         const done    = actions.filter(a => a.status === '완료').length;
@@ -2133,7 +2165,7 @@ async function showLawDetail(lawId) {
     </div>`);
 
   try {
-    const resp = await fetch(`${API_BASE}/api/v1/law-diff/${lawId}`, { signal: AbortSignal.timeout(20000) });
+    const resp = await apiFetch(`${API_BASE}/api/v1/law-diff/${lawId}`, { signal: AbortSignal.timeout(20000) });
     const apiData = await resp.json();
 
     if (!apiData.error) {
@@ -2331,7 +2363,7 @@ async function requestAIAnalysis(lawId, btn) {
   if (textEl) textEl.textContent = '';
 
   try {
-    const resp = await fetch(`${API_BASE}/api/v1/law-analyze`, {
+    const resp = await apiFetch(`${API_BASE}/api/v1/law-analyze`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -2502,7 +2534,7 @@ async function showRelatedLaw(id) {
     </div>`);
 
   try {
-    const resp = await fetch(`${API_BASE}/api/v1/law-diff/${id}`, { signal: AbortSignal.timeout(20000) });
+    const resp = await apiFetch(`${API_BASE}/api/v1/law-diff/${id}`, { signal: AbortSignal.timeout(20000) });
     const data = await resp.json();
 
     const loadEl = document.getElementById(`related-loading-${id}`);
@@ -2847,7 +2879,7 @@ async function runFullPipeline() {
   _setBanner('⏳ 파이프라인 실행 중... 법령수집 → 금지행위추출 → 업무규칙생성 (1~2분 소요)', '#1E40AF', '#EFF6FF', '#3B82F6');
 
   try {
-    const resp = await fetch(
+    const resp = await apiFetch(
       `${API_BASE}/api/v1/clients/${ACTIVE_CLIENT_ID}/sessions/${ACTIVE_SESSION_ID}/pipeline/run`,
       { method:'POST', headers:{'Content-Type':'application/json'}, body:'{}', signal: AbortSignal.timeout(300000) }
     );
@@ -2911,7 +2943,7 @@ async function autoExtractAll() {
   if (tbody) tbody.innerHTML = `<tr><td colspan="6" style="text-align:center;padding:32px;color:#6B7280;font-size:13px;">⏳ AI 분석 중... (30~90초)</td></tr>`;
 
   try {
-    const resp = await fetch(
+    const resp = await apiFetch(
       `${API_BASE}/api/v1/clients/${ACTIVE_CLIENT_ID}/sessions/${ACTIVE_SESSION_ID}/extract`,
       { method:'POST', headers:{'Content-Type':'application/json'},
         body: JSON.stringify({ law_diffs: allDiffs }),
@@ -2966,7 +2998,7 @@ async function autoGenerateRules() {
   _setRulesBanner(`⏳ 업무규칙 생성 중... ${withMapping.length}건 처리 (30~60초)`);
 
   try {
-    const resp = await fetch(
+    const resp = await apiFetch(
       `${API_BASE}/api/v1/clients/${ACTIVE_CLIENT_ID}/sessions/${ACTIVE_SESSION_ID}/generate-rules`,
       { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({}),
         signal: AbortSignal.timeout(300000) }
@@ -3017,7 +3049,7 @@ async function extractForLaw(lawId, mode = 'period') {
       body = { law_ids: [lawId] };
     }
 
-    const resp = await fetch(
+    const resp = await apiFetch(
       `${API_BASE}/api/v1/clients/${ACTIVE_CLIENT_ID}/sessions/${ACTIVE_SESSION_ID}/extract`,
       { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body), signal: AbortSignal.timeout(180000) }
     );
@@ -3643,7 +3675,7 @@ async function runAiAnalysis(id) {
   const btn = document.querySelector(`button[onclick="runAiAnalysis('${id}')"]`);
   if (btn) { btn.textContent = '⏳ 분석 중...'; btn.disabled = true; }
   try {
-    const res = await fetch(`${API_BASE}/api/v1/classify-regulation`, {
+    const res = await apiFetch(`${API_BASE}/api/v1/classify-regulation`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -3731,7 +3763,16 @@ function _renderStatDetailModal(label, fn) {
     </div>`);
 }
 
-function setRuleStatus(id, status) {
+async function setRuleStatus(id, status) {
+  if (!_DEMO_MODE) {
+    try {
+      const value = {'승인':'completed','검토':'reviewing','협의필요':'discussion','보류':'on_hold'}[status];
+      const response = await apiFetch(`${API_BASE}/api/v1/clients/${ACTIVE_CLIENT_ID}/sessions/${ACTIVE_SESSION_ID}/rules/${id}`, {
+        method:'PUT', headers:{'Content-Type':'application/json'}, body:JSON.stringify({status:value})
+      });
+      if (!response.ok) throw new Error('상태 저장 실패');
+    } catch (error) { showToast(error.message); return; }
+  }
   const now = new Date().toLocaleString('ko-KR', { month:'2-digit', day:'2-digit', hour:'2-digit', minute:'2-digit' });
   _ruleActions[id] = { status, ts: now };
   if (!_ruleActionHistory[id]) _ruleActionHistory[id] = [];
@@ -3743,9 +3784,24 @@ function setRuleStatus(id, status) {
 // ═══════════════════════════════════════
 // EXPORT / TOAST
 // ═══════════════════════════════════════
-function exportData(format) {
-  const msgs = { json:'rules.json 내보내기 완료', excel:'rules.xlsx 내보내기 완료', pdf:'compliance_report.pdf 생성 완료' };
-  showToast(msgs[format]);
+async function exportData(format) {
+  if (format === 'pdf') { window.print(); return; }
+  try {
+    let blob;
+    const extension = format === 'excel' ? 'xlsx' : 'json';
+    if (_DEMO_MODE) {
+      if (extension === 'xlsx') throw new Error('데모에서는 JSON 내보내기를 사용하세요.');
+      blob = new Blob([JSON.stringify(_rulesCache, null, 2)], {type:'application/json'});
+    } else {
+      const response = await apiFetch(`${API_BASE}/api/v1/clients/${ACTIVE_CLIENT_ID}/sessions/${ACTIVE_SESSION_ID}/export?format=${extension}`);
+      if (!response.ok) throw new Error('내보내기 실패');
+      blob = await response.blob();
+    }
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a'); link.href = url; link.download = `rules.${extension}`;
+    link.click(); setTimeout(() => URL.revokeObjectURL(url), 1000);
+    showToast('파일 다운로드 시작');
+  } catch (error) { showToast(error.message); }
 }
 
 function showToast(msg) {
@@ -3819,8 +3875,8 @@ async function loadImprovement() {
   try {
     // 전체 목록 (이월 포함)
     const [listResp, summaryResp] = await Promise.all([
-      fetch(`${API_BASE}/api/v1/improvement/${ACTIVE_CLIENT_ID}`, { signal: AbortSignal.timeout(10000) }),
-      fetch(`${API_BASE}/api/v1/improvement/summary/${ACTIVE_CLIENT_ID}/${period}`, { signal: AbortSignal.timeout(10000) }),
+      apiFetch(`${API_BASE}/api/v1/improvement/${ACTIVE_CLIENT_ID}`, { signal: AbortSignal.timeout(10000) }),
+      apiFetch(`${API_BASE}/api/v1/improvement/summary/${ACTIVE_CLIENT_ID}/${period}`, { signal: AbortSignal.timeout(10000) }),
     ]);
 
     if (!listResp.ok) throw new Error(`HTTP ${listResp.status}`);
@@ -4007,7 +4063,7 @@ async function patchImprAction(actionId, payload) {
   }
 
   try {
-    const resp = await fetch(`${API_BASE}/api/v1/improvement/${actionId}`, {
+    const resp = await apiFetch(`${API_BASE}/api/v1/improvement/${actionId}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
@@ -4039,7 +4095,7 @@ async function autoCreateFromInspection() {
   // 해당 기간 이행점검에서 '개선필요' 항목 수집
   let checkIds = [];
   try {
-    const resp = await fetch(`${API_BASE}/api/v1/inspection/${ACTIVE_CLIENT_ID}/${period}`, { signal: AbortSignal.timeout(10000) });
+    const resp = await apiFetch(`${API_BASE}/api/v1/inspection/${ACTIVE_CLIENT_ID}/${period}`, { signal: AbortSignal.timeout(10000) });
     const data  = await resp.json();
     checkIds = (data.items || []).filter(i => i.result === '개선필요' && i.check_id).map(i => i.check_id);
   } catch(e) { showToast('이행점검 데이터 로딩 실패'); return; }
@@ -4047,7 +4103,7 @@ async function autoCreateFromInspection() {
   if (!checkIds.length) { showToast('개선필요 항목이 없습니다'); return; }
 
   try {
-    const resp = await fetch(`${API_BASE}/api/v1/improvement/auto-create-from-inspection`, {
+    const resp = await apiFetch(`${API_BASE}/api/v1/improvement/auto-create-from-inspection`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ client_id: ACTIVE_CLIENT_ID, period, check_ids: checkIds }),
       signal: AbortSignal.timeout(10000),
@@ -4121,7 +4177,7 @@ async function submitImprAction(period) {
   };
 
   try {
-    const resp = await fetch(`${API_BASE}/api/v1/improvement`, {
+    const resp = await apiFetch(`${API_BASE}/api/v1/improvement`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body), signal: AbortSignal.timeout(8000),
     });
@@ -4171,12 +4227,11 @@ function initInspectionPeriod() {
   }
 }
 
-// 실제 모드: 백엔드에 wf_step 컬럼이 없으므로 점검 결과(result)로 워크플로우 단계를 유도한다.
-//   적정·해당없음 → 3(최종 승인 완료) / 개선필요 → 2(부서장 확인, 개선 대기) / 미점검 → 0
+// 승인 상태는 서버에 저장된 값만 사용한다. 기존 기록은 승인 이력 없음(0)으로 표시한다.
 function applyWfStep(item) {
   if (item.wf_step !== undefined && item.wf_step !== null) return item;
   const r = item.result;
-  item.wf_step = (r === '적정' || r === '해당없음') ? 3 : (r === '개선필요') ? 2 : 0;
+  item.wf_step = 0;
   return item;
 }
 
@@ -4206,7 +4261,7 @@ async function loadInspection() {
   if (listBody)    listBody.innerHTML    = `<div style="padding:28px;text-align:center;color:#9CA3AF;">⏳ 불러오는 중...</div>`;
 
   try {
-    const resp = await fetch(`${API_BASE}/api/v1/inspection/${ACTIVE_CLIENT_ID}/${period}`, {
+    const resp = await apiFetch(`${API_BASE}/api/v1/inspection/${ACTIVE_CLIENT_ID}/${period}`, {
       signal: AbortSignal.timeout(15000)
     });
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
@@ -4221,8 +4276,8 @@ async function loadInspection() {
 
 function renderInspectionSummary(s) {
   const total   = s.total   || _inspCache.length;
-  const done    = s.done    || 0;
-  const needs   = s.needs_improvement || 0;
+  const done    = s.done ?? _inspCache.filter(i => ['적정','해당없음'].includes(i.result)).length;
+  const needs   = s.needs_improvement ?? _inspCache.filter(i => i.result === '개선필요').length;
   const notChk  = s.not_checked ?? (total - done - needs);
   const pct     = total > 0 ? Math.round((done / total) * 100) : 0;
 
@@ -4425,7 +4480,7 @@ async function saveInspCheck(ruleId) {
   }
 
   try {
-    const resp = await fetch(`${API_BASE}/api/v1/inspection/upsert`, {
+    const resp = await apiFetch(`${API_BASE}/api/v1/inspection/upsert`, {
       method:'POST', headers:{'Content-Type':'application/json'},
       body: JSON.stringify({
         client_id: ACTIVE_CLIENT_ID,
@@ -4538,7 +4593,7 @@ async function loadReport() {
   }
 
   try {
-    const resp = await fetch(`${API_BASE}/api/v1/reports/${ACTIVE_CLIENT_ID}/${quarter}`, { signal: AbortSignal.timeout(10000) });
+    const resp = await apiFetch(`${API_BASE}/api/v1/reports/${ACTIVE_CLIENT_ID}/${quarter}`, { signal: AbortSignal.timeout(10000) });
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
     _reportCache = await resp.json();
     await loadMonthlyBreakdown(quarter);
@@ -4558,10 +4613,10 @@ async function loadMonthlyBreakdown(quarter) {
   });
   const results = await Promise.all(months.map(async m => {
     try {
-      const r = await fetch(`${API_BASE}/api/v1/inspection/summary/${ACTIVE_CLIENT_ID}/${m}`, { signal: AbortSignal.timeout(8000) });
+      const r = await apiFetch(`${API_BASE}/api/v1/inspection/summary/${ACTIVE_CLIENT_ID}/${m}`, { signal: AbortSignal.timeout(8000) });
       if (!r.ok) return { month: m, total:0, ok:0, needs_improvement:0, not_applicable:0, not_checked:0 };
       const d = await r.json();
-      return { month: m, total: d.total||0, ok: d.done||0, needs_improvement: d.needs||0, not_applicable: d.not_applicable||0, not_checked: d.not_checked||0 };
+      return { month: m, total: d.total||0, ok: d.results?.적정||0, needs_improvement: d.results?.개선필요||0, not_applicable: d.results?.해당없음||0, not_checked: d.results?.미점검||0 };
     } catch { return { month: m, total:0, ok:0, needs_improvement:0, not_applicable:0, not_checked:0 }; }
   }));
   _reportMonthly = results;
@@ -4725,7 +4780,7 @@ async function advanceReportStatus() {
 
   try {
     if (!_reportCache.id) await saveReport();
-    const resp = await fetch(`${API_BASE}/api/v1/reports/${_reportCache.id}/status`, {
+    const resp = await apiFetch(`${API_BASE}/api/v1/reports/${_reportCache.id}/status`, {
       method: 'PATCH', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ status: nextStatus, actor }),
       signal: AbortSignal.timeout(8000),
@@ -4752,7 +4807,7 @@ async function saveReport() {
   }
 
   try {
-    const resp = await fetch(`${API_BASE}/api/v1/reports`, {
+    const resp = await apiFetch(`${API_BASE}/api/v1/reports`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ client_id: ACTIVE_CLIENT_ID, quarter, note }),
       signal: AbortSignal.timeout(10000),
@@ -4784,7 +4839,7 @@ function updateClientHeader() {
 // ── 전체 고객사 목록 로드 ────────────────────────────────────
 async function loadClients() {
   try {
-    const res = await fetch(`${API_BASE}/api/v1/clients`, { signal: AbortSignal.timeout(8000) });
+    const res = await apiFetch(`${API_BASE}/api/v1/clients`, { signal: AbortSignal.timeout(8000) });
     if (!res.ok) return;
     _allClients = await res.json();
   } catch(e) { /* 오프라인/에러 시 무시 */ }
@@ -4856,7 +4911,7 @@ async function switchClient(client) {
   } else {
     // 해당 고객사의 최신 세션 조회
     try {
-      const res = await fetch(`${API_BASE}/api/v1/clients/${client.id}/sessions`, { signal: AbortSignal.timeout(8000) });
+      const res = await apiFetch(`${API_BASE}/api/v1/clients/${client.id}/sessions`, { signal: AbortSignal.timeout(8000) });
       if (res.ok) {
         const sessions = await res.json();
         if (sessions.length) sessionId = sessions[0].id;
@@ -4939,7 +4994,7 @@ async function onboardStep1Next() {
   const note = document.getElementById('ob-note').value.trim();
 
   try {
-    const res = await fetch(`${API_BASE}/api/v1/clients`, {
+    const res = await apiFetch(`${API_BASE}/api/v1/clients`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ name, industry, note }),
       signal: AbortSignal.timeout(8000),
@@ -4949,7 +5004,7 @@ async function onboardStep1Next() {
     _obCreatedClientId = client.id;
     // 신규 세션도 자동 생성
     const today = new Date().toISOString().slice(0,10);
-    await fetch(`${API_BASE}/api/v1/clients/${client.id}/sessions`, {
+    await apiFetch(`${API_BASE}/api/v1/clients/${client.id}/sessions`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ label: `${name} 초기 분석 세션`, period_type: '1m', period_from: today }),
       signal: AbortSignal.timeout(8000),
@@ -4988,7 +5043,7 @@ async function onboardStep2Upload() {
   fd.append('doc_type', 'duty_structure');
 
   try {
-    const res = await fetch(`${API_BASE}/api/v1/clients/${_obCreatedClientId}/documents`, {
+    const res = await apiFetch(`${API_BASE}/api/v1/clients/${_obCreatedClientId}/documents`, {
       method: 'POST', body: fd, signal: AbortSignal.timeout(30000),
     });
     if (!res.ok) throw new Error('업로드 실패');
@@ -4998,7 +5053,7 @@ async function onboardStep2Upload() {
     msg.textContent = 'AI 책무구조 파싱 중…';
 
     // 책무구조 파싱
-    const parseRes = await fetch(`${API_BASE}/api/v1/clients/${_obCreatedClientId}/duty-structure`, {
+    const parseRes = await apiFetch(`${API_BASE}/api/v1/clients/${_obCreatedClientId}/duty-structure`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ doc_ids: [doc.id] }),
       signal: AbortSignal.timeout(60000),
@@ -5044,7 +5099,7 @@ async function showOnboardComplete(hasDoc) {
   const preview = document.getElementById('ob-template-preview');
   preview.innerHTML = '';
   try {
-    const res = await fetch(`${API_BASE}/api/v1/templates/${encodeURIComponent(industry)}`, { signal: AbortSignal.timeout(6000) });
+    const res = await apiFetch(`${API_BASE}/api/v1/templates/${encodeURIComponent(industry)}`, { signal: AbortSignal.timeout(6000) });
     if (res.ok) {
       const data = await res.json();
       preview.innerHTML = data.rules.map(r =>
@@ -5065,7 +5120,7 @@ async function applyIndustryTemplate() {
   btn.textContent = '적용 중…';
 
   try {
-    const res = await fetch(`${API_BASE}/api/v1/clients/${_obCreatedClientId}/apply-template`, {
+    const res = await apiFetch(`${API_BASE}/api/v1/clients/${_obCreatedClientId}/apply-template`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ industry }),
       signal: AbortSignal.timeout(30000),
@@ -5124,7 +5179,7 @@ async function saveReportNote() {
   }
 
   try {
-    await fetch(`${API_BASE}/api/v1/reports/${_reportCache.id}/note`, {
+    await apiFetch(`${API_BASE}/api/v1/reports/${_reportCache.id}/note`, {
       method: 'PATCH', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ note }), signal: AbortSignal.timeout(8000),
     });

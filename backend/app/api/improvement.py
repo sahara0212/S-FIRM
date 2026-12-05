@@ -5,6 +5,8 @@ from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
+from sqlalchemy import func
+from app.api.inspection import validate_period, client_rules
 
 from app.db.database import get_db
 from app.db.models import ImprovementAction, InspectionCheck, BusinessRule, DutyMapping, ProhibitedAct
@@ -144,6 +146,16 @@ def get_summary(client_id: str, period: str, db: Session = Depends(get_db)):
 # ── 생성 ───────────────────────────────────────────────────────────────────────
 @router.post("")
 def create_action(body: ActionCreate, db: Session = Depends(get_db)):
+    validate_period(body.origin_period)
+    rules = client_rules(db, body.client_id)
+    if body.rule_id and not rules.filter(BusinessRule.id == body.rule_id).first():
+        raise HTTPException(404, "해당 고객사의 업무규칙을 찾을 수 없습니다.")
+    if body.check_id:
+        check = db.get(InspectionCheck, body.check_id)
+        if not check or check.client_id != body.client_id or check.period != body.origin_period:
+            raise HTTPException(404, "해당 고객사와 기간의 점검을 찾을 수 없습니다.")
+        if body.rule_id and check.rule_id != body.rule_id:
+            raise HTTPException(400, "점검과 업무규칙이 일치하지 않습니다.")
     if body.action_type not in VALID_TYPES:
         raise HTTPException(400, f"action_type은 {VALID_TYPES} 중 하나여야 합니다.")
     action = ImprovementAction(
@@ -174,6 +186,8 @@ def update_action(action_id: str, body: ActionUpdate, db: Session = Depends(get_
         action.status = body.status
         if body.status == "완료":
             action.completed_at = datetime.utcnow()
+        else:
+            action.completed_at = None
     if body.action_result is not None: action.action_result = body.action_result
     if body.action_plan   is not None: action.action_plan   = body.action_plan
     if body.due_date      is not None: action.due_date      = body.due_date
@@ -190,9 +204,13 @@ def carryover(client_id: str, from_period: str, to_period: str, db: Session = De
     from_period의 미완료/진행중 항목을 to_period 로 이월 표시.
     실제로 새 레코드를 만들지 않고 carryover_count + last_period를 업데이트.
     """
+    validate_period(from_period)
+    validate_period(to_period)
+    if to_period <= from_period:
+        raise HTTPException(400, "이월 대상은 이후 기간이어야 합니다.")
     incomplete = db.query(ImprovementAction).filter(
         ImprovementAction.client_id    == client_id,
-        ImprovementAction.origin_period == from_period,
+        func.coalesce(ImprovementAction.last_period, ImprovementAction.origin_period) == from_period,
         ImprovementAction.status.in_(["미완료", "진행중"]),
     ).all()
 
@@ -214,7 +232,9 @@ def auto_create(body: dict, db: Session = Depends(get_db)):
     """
     client_id  = body.get("client_id")
     period     = body.get("period")
-    check_ids  = body.get("check_ids", [])
+    check_ids  = list(dict.fromkeys(body.get("check_ids", [])))
+    validate_period(period)
+    client_rules(db, client_id)
 
     existing = {
         a.check_id for a in
@@ -229,7 +249,7 @@ def auto_create(body: dict, db: Session = Depends(get_db)):
         if cid in existing:
             continue
         chk = db.get(InspectionCheck, cid)
-        if not chk or chk.result != "개선필요":
+        if not chk or chk.client_id != client_id or chk.period != period or chk.result != "개선필요":
             continue
         rule = db.get(BusinessRule, chk.rule_id) if chk.rule_id else None
         title = f"[{period}] {rule.name if rule else '업무규칙'} — 개선필요 조치"

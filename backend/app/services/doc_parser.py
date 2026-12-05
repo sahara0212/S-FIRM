@@ -8,18 +8,35 @@ from pathlib import Path
 
 def extract_text(filename: str, content: bytes) -> str:
     ext = Path(filename).suffix.lower()
-    if ext == ".pptx":
-        return _parse_pptx(content)
-    elif ext == ".docx":
-        return _parse_docx(content)
-    elif ext in (".xlsx", ".xls"):
-        return _parse_xlsx(content)
-    else:
-        # 평문 텍스트 시도
+    parsers = {".pptx": _parse_pptx, ".docx": _parse_docx, ".xlsx": _parse_xlsx,
+               ".xls": _parse_xls, ".pdf": _parse_pdf, ".txt": _parse_txt}
+    if ext not in parsers:
+        raise ValueError("지원하지 않는 파일 형식입니다.")
+    text = parsers[ext](content).strip()
+    if not text:
+        raise ValueError("추출 가능한 텍스트가 없습니다. 스캔 문서는 OCR 처리 후 업로드하세요.")
+    return text
+
+
+def _parse_txt(content):
+    for encoding in ("utf-8-sig", "cp949"):
         try:
-            return content.decode("utf-8")
-        except Exception:
-            return ""
+            return content.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+    raise ValueError("텍스트 인코딩을 확인하세요 (UTF-8 또는 CP949).")
+
+
+def _parse_pdf(content):
+    from pypdf import PdfReader
+    return "\n".join(page.extract_text() or "" for page in PdfReader(io.BytesIO(content)).pages)
+
+
+def _parse_xls(content):
+    import xlrd
+    workbook = xlrd.open_workbook(file_contents=content)
+    return "\n".join(" | ".join(str(cell) for cell in sheet.row_values(row) if str(cell).strip())
+                     for sheet in workbook.sheets() for row in range(sheet.nrows))
 
 
 def _parse_pptx(content: bytes) -> str:

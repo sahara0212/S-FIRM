@@ -7,10 +7,12 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from dotenv import load_dotenv
+load_dotenv(os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".env")), override=False)
 import anthropic
 from app.services.law_api import fetcher
 from app.core.analyzer import analyzer
-from app.db.database import init_db
+from app.db.database import init_db, engine
+from sqlalchemy import text
 from app.db.seed import seed_initial_data
 from app.api import clients as clients_router
 from app.api import documents as documents_router
@@ -21,9 +23,10 @@ from app.api import reports as reports_router
 from app.api import templates as templates_router
 from app.api import auth as auth_router
 from app.api import grc_import as grc_import_router
+from app.api import exports as exports_router
 from app.services.scheduler import create_scheduler
 
-load_dotenv(os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".env")), override=True)
+
 
 # Resolve paths relative to this file (works regardless of cwd)
 _BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
@@ -34,9 +37,14 @@ _scheduler = create_scheduler()
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    _scheduler.start()
-    yield
-    _scheduler.shutdown()
+    enabled = os.getenv("SFIRM_SCHEDULER_ENABLED", "1").lower() not in {"0", "false", "off"}
+    if enabled:
+        _scheduler.start()
+    try:
+        yield
+    finally:
+        if enabled:
+            _scheduler.shutdown()
 
 app = FastAPI(title="S-FIRM Compliance API", version="2.0", lifespan=lifespan)
 
@@ -54,6 +62,7 @@ app.include_router(improvement_router.router)
 app.include_router(reports_router.router)
 app.include_router(templates_router.router)
 app.include_router(grc_import_router.router)
+app.include_router(exports_router.router)
 
 app.add_middleware(
     CORSMiddleware,
@@ -65,6 +74,20 @@ app.add_middleware(
 # 정적 파일 (매뉴얼 PDF 등)
 if os.path.isdir(_DOCS_DIR):
     app.mount("/docs", StaticFiles(directory=_DOCS_DIR), name="docs")
+
+
+@app.get("/api/v1/health")
+def health():
+    try:
+        with engine.connect() as connection:
+            connection.execute(text("SELECT 1"))
+    except Exception:
+        return JSONResponse({"status": "error", "database": "unavailable"}, status_code=503)
+    return {"status": "ok", "database": "connected",
+            "scheduler_running": _scheduler.running,
+            "integrations": {"ai_configured": bool(os.getenv("ANTHROPIC_API_KEY")),
+                             "law_account_configured": bool(os.getenv("OPEN_API_KEY"))},
+            "persistent_volume_configured": bool(os.getenv("RAILWAY_VOLUME_MOUNT_PATH"))}
 
 
 @app.get("/")
@@ -139,6 +162,8 @@ def get_law_monitoring(
         cached = _load_law_cache(cache_key)
         if cached:
             cached["law_api_status"]  = "cached"
+            cached["period_data_verified"] = False
+            cached["cache_warning"] = "마지막 수집분입니다. 현재 조회 기간의 변경 건수는 검증되지 않았습니다."
             cached["law_api_message"] = fetcher.last_error or ""
             return JSONResponse(cached)
 
